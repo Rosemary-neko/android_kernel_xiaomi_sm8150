@@ -55,6 +55,12 @@ jobs:
           grep -E '^CONFIG_(KSU|KSU_SUSFS|LOCALVERSION|NF_TABLES|SYSVIPC|IPC_NS|NOMOUNT|DEBUG_INFO_BTF|LTO_CLANG_THIN)=' "$O/.config" || true
           grep -q '^CONFIG_KSU=y' "$O/.config"
 
+      - name: Compile KSU objects (fast fail)
+        run: |
+          set -o pipefail
+          make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee ksu-build.log
+          test -f out/drivers/kernelsu/kernelsu.o || test -f out/drivers/kernelsu/built-in.a
+
       - name: Build kernel
         run: |
           set -o pipefail
@@ -95,6 +101,7 @@ jobs:
           name: logs-${{ matrix.variant }}
           path: |
             build.log
+            ksu-build.log
             dtbo.log
             out/.config
           if-no-files-found: ignore
