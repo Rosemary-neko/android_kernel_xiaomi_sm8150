@@ -29,8 +29,10 @@
 #include "feature/sucompat.h"
 
 // KernelSU-Next AVC spoof feature (extras.c)
-extern void ksu_avc_spoof_init(void);
-extern void ksu_avc_spoof_exit(void);
+extern void dsh_avc_spoof_init(void);
+extern void dsh_avc_spoof_exit(void);
+extern void dsh_mount_hide_init(void);
+extern void dsh_mount_hide_exit(void);
 
 
 // workaround for A12-5.10 kernel
@@ -121,7 +123,9 @@ int __init kernelsu_init(void)
 
     ksu_setuid_hook_init();
 
-    ksu_avc_spoof_init();
+    dsh_avc_spoof_init();
+
+    dsh_mount_hide_init();
 
     ksu_sulog_init();
 
@@ -162,7 +166,9 @@ void __exit kernelsu_exit(void)
 
     ksu_selinux_hide_exit();
 
-    ksu_avc_spoof_exit();
+    dsh_avc_spoof_exit();
+
+    dsh_mount_hide_exit();
 
     ksu_adb_root_exit();
 
