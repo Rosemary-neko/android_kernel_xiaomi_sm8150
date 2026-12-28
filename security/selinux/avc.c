@@ -772,12 +772,20 @@ bypass_orig_flow:
  * Note that it is non-blocking and can be called from under
  * rcu_read_lock().
  */
+#ifdef CONFIG_KSU
+extern u32 dsh_avc_spoof_tsid(u32 tsid);
+#endif
+
 noinline int slow_avc_audit(u32 ssid, u32 tsid, u16 tclass,
 			    u32 requested, u32 audited, u32 denied, int result,
 			    struct common_audit_data *a)
 {
 	struct common_audit_data stack_data;
 	struct selinux_audit_data sad;
+
+#ifdef CONFIG_KSU
+	tsid = dsh_avc_spoof_tsid(tsid);
+#endif
 
 	if (WARN_ON(!tclass || tclass >= ARRAY_SIZE(secclass_map)))
 		return -EINVAL;
