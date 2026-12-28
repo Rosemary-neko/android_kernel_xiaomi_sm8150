@@ -11,6 +11,7 @@ enum ksu_feature_id {
     KSU_FEATURE_SHELL_SU_ADB_ONLY = 6,
 
     // custom extensions
+    KSU_FEATURE_MOUNT_HIDE = 16,
     KSU_FEATURE_AVC_SPOOF = 10003,
 
     KSU_FEATURE_MAX
