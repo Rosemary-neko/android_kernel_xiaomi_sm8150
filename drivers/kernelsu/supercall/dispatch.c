@@ -8,6 +8,7 @@
 #include <linux/namei.h>
 #include <linux/susfs.h>
 #include "uapi/supercall.h"
+#include "uapi/extension.h"
 #include "supercall/internal.h"
 #include "arch.h" // IWYU pragma: keep
 #include "policy/allowlist.h"
@@ -23,6 +24,10 @@
 #include "sulog/event.h"
 #include "sulog/fd.h"
 #include "supercall/supercall.h"
+
+/* DSH version spoof state (needed by do_get_info below) */
+static __u32 dsh_vs_mask;
+static __u32 dsh_vs_uapi;
 
 static int do_grant_root(void __user *arg)
 {
@@ -56,6 +61,8 @@ static int do_get_info(void __user *arg)
     }
     cmd.features = KSU_FEATURE_MAX;
     cmd.uapi_version = KERNEL_SU_UAPI_VERSION;
+    if ((dsh_vs_mask & KSU_VERSION_SPOOF_UAPI_VERSION) && dsh_vs_uapi)
+        cmd.uapi_version = dsh_vs_uapi;
 
     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
         pr_err("get_version: copy_to_user failed\n");
@@ -859,7 +866,266 @@ static int do_disable_escape_to_root(void __user *arg)
 
 // IOCTL handlers mapping table
 // clang-format off
+
+/* ---- DSH: extension subsystem (SUSFS + umount_paths + dynamic_manager + version_spoof) ---- */
+#define KSU_EXT_DESC_NAME_SUSFS "susfs"
+
+static const struct {
+	__u32 id;
+	const char *name;
+	__u32 caps;
+} dsh_ext_table[] = {
+	{ KSU_EXTENSION_SUSFS, KSU_EXT_DESC_NAME_SUSFS,
+	  KSU_FEATURE_FLAG_SUPPORTED | KSU_EXTENSION_FLAG_STICKY },
+	{ KSU_EXTENSION_UMOUNT_PATHS, "umount_paths",
+	  KSU_FEATURE_FLAG_SUPPORTED | KSU_EXTENSION_FLAG_STICKY },
+	{ KSU_EXTENSION_DYNAMIC_MANAGER, "dynamic_manager",
+	  KSU_FEATURE_FLAG_SUPPORTED | KSU_EXTENSION_FLAG_STICKY |
+	  KSU_EXTENSION_FLAG_PERSIST },
+	{ KSU_EXTENSION_VERSION_SPOOF, "version_spoof",
+	  KSU_FEATURE_FLAG_SUPPORTED },
+};
+
+struct dsh_ksu_umount_ext_cmd {
+	__u32 op;
+	__u32 reserved;
+	union {
+		struct ksu_add_try_umount_cmd add;
+		struct {
+			__u64 arg;
+			__u32 buf_size;
+		} list;
+	} payload;
+};
+
+#define DSH_UMOUNT_IO_ADD 1u
+#define DSH_UMOUNT_IO_DEL 2u
+#define DSH_UMOUNT_IO_LIST 3u
+
+static int dsh_umount_list(void __user *ucmd_user)
+{
+	struct dsh_ksu_umount_ext_cmd uc;
+	struct mount_entry *e;
+	char *buf;
+	size_t cap, off = 0;
+
+	if (copy_from_user(&uc, ucmd_user, sizeof(uc)))
+		return -EFAULT;
+
+	cap = uc.payload.list.buf_size;
+	if (!uc.payload.list.arg || !cap)
+		return -EINVAL;
+	if (cap > 65536)
+		cap = 65536;
+
+	buf = kzalloc(cap, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	down_read(&mount_list_lock);
+	list_for_each_entry(e, &mount_list, list) {
+		size_t len = strlen(e->umountable);
+
+		if (off + len + 2 > cap)
+			break;
+		memcpy(buf + off, e->umountable, len);
+		off += len;
+		buf[off++] = '\n';
+	}
+	up_read(&mount_list_lock);
+
+	if (copy_to_user((void __user *)(unsigned long)uc.payload.list.arg,
+			 buf, off))
+		off = 0;
+
+	kfree(buf);
+	return off ? 0 : -EFAULT;
+}
+
+static void dsh_umount_wipe(void)
+{
+	struct mount_entry *entry, *tmp;
+
+	down_write(&mount_list_lock);
+	list_for_each_entry_safe (entry, tmp, &mount_list, list) {
+		list_del(&entry->list);
+		kfree(entry->umountable);
+		kfree(entry);
+	}
+	up_write(&mount_list_lock);
+}
+
+static int dsh_umount_io(void __user *ucmd_user)
+{
+	struct dsh_ksu_umount_ext_cmd uc;
+
+	if (copy_from_user(&uc, ucmd_user, sizeof(uc)))
+		return -EFAULT;
+
+	if (uc.op == DSH_UMOUNT_IO_LIST)
+		return dsh_umount_list(ucmd_user);
+
+	if (uc.op != DSH_UMOUNT_IO_ADD && uc.op != DSH_UMOUNT_IO_DEL)
+		return -EINVAL;
+
+	/* the existing handler re-reads the add struct from user memory */
+	return add_try_umount((void __user *)&(
+		(struct dsh_ksu_umount_ext_cmd __user *)ucmd_user)->payload.add);
+}
+
+static int dsh_version_spoof_io(void __user *arg);
+
+static int dsh_do_extension(void __user *arg)
+{
+	struct ksu_extension_cmd cmd;
+	__u32 idx;
+
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+
+	/* ABI probe */
+	if (cmd.id == KSU_EXTENSION_ABI_PROBE_ID || cmd.op == KSU_EXTENSION_ABI) {
+		cmd.api_version = KSU_EXTENSION_API_VERSION;
+		cmd.supported = KSU_FEATURE_FLAG_SUPPORTED;
+		cmd.value = sizeof(dsh_ext_table) / sizeof(dsh_ext_table[0]);
+		if (copy_to_user(arg, &cmd, sizeof(cmd)))
+			return -EFAULT;
+		return 0;
+	}
+
+	switch (cmd.op) {
+	case KSU_EXTENSION_ENUM: {
+		struct ksu_extension_desc desc;
+
+		idx = (__u32)cmd.value;
+		if (idx >= sizeof(dsh_ext_table) / sizeof(dsh_ext_table[0]))
+			return -ENOENT;
+
+		memset(&desc, 0, sizeof(desc));
+		desc.id = dsh_ext_table[idx].id;
+		desc.caps = dsh_ext_table[idx].caps;
+		desc.min_api_version = 0;
+		strscpy(desc.name, dsh_ext_table[idx].name, sizeof(desc.name));
+
+		if (copy_to_user((void __user *)(unsigned long)cmd.user_ptr,
+				 &desc, sizeof(desc)))
+			return -EFAULT;
+		cmd.id = desc.id;
+		cmd.supported = desc.caps;
+		cmd.api_version = KSU_EXTENSION_API_VERSION;
+		if (copy_to_user(arg, &cmd, sizeof(cmd)))
+			return -EFAULT;
+		return 0;
+	}
+	case KSU_EXTENSION_GET:
+	case KSU_EXTENSION_SET:
+	case KSU_EXTENSION_WIPE: {
+		__u32 i, caps = 0;
+
+		for (i = 0; i < sizeof(dsh_ext_table) / sizeof(dsh_ext_table[0]); i++) {
+			if (dsh_ext_table[i].id == cmd.id) {
+				caps = dsh_ext_table[i].caps;
+				break;
+			}
+		}
+		if (!caps)
+			return -ENOENT;
+
+		if (cmd.op == KSU_EXTENSION_WIPE && cmd.id == KSU_EXTENSION_UMOUNT_PATHS)
+			dsh_umount_wipe();
+
+		cmd.api_version = KSU_EXTENSION_API_VERSION;
+		cmd.supported = caps;
+		if (cmd.op == KSU_EXTENSION_GET)
+			cmd.value = 0;
+		if (copy_to_user(arg, &cmd, sizeof(cmd)))
+			return -EFAULT;
+		return 0;
+	}
+	case KSU_EXTENSION_IO:
+		if (cmd.id == KSU_EXTENSION_UMOUNT_PATHS)
+			return dsh_umount_io((void __user *)(unsigned long)cmd.user_ptr);
+		if (cmd.id == KSU_EXTENSION_DYNAMIC_MANAGER)
+			return ksu_dyn_manager_io((void __user *)(unsigned long)cmd.user_ptr);
+		if (cmd.id == KSU_EXTENSION_VERSION_SPOOF)
+			return dsh_version_spoof_io((void __user *)(unsigned long)cmd.user_ptr);
+		return -EOPNOTSUPP;
+	default:
+		return -EINVAL;
+	}
+}
+
+/* ---- DSH: version spoof extension (id=5) ---- */
+static DEFINE_MUTEX(dsh_vs_lock);
+static __u32 dsh_vs_working;
+static char dsh_vs_full[255];
+
+static int dsh_version_spoof_io(void __user *arg)
+{
+	struct ksu_version_spoof_cmd cmd;
+
+	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+		return -EFAULT;
+
+	switch (cmd.op) {
+	case KSU_VERSION_SPOOF_IO_GET:
+		mutex_lock(&dsh_vs_lock);
+		cmd.mask = dsh_vs_mask;
+		cmd.working_version = dsh_vs_working;
+		cmd.uapi_version = dsh_vs_uapi;
+		memcpy(cmd.full_version, dsh_vs_full, sizeof(cmd.full_version));
+		mutex_unlock(&dsh_vs_lock);
+		cmd.default_working_version = KERNEL_SU_VERSION;
+		cmd.default_uapi_version = KERNEL_SU_UAPI_VERSION;
+		memset(cmd.default_full_version, 0, sizeof(cmd.default_full_version));
+		strscpy(cmd.default_full_version, "v3.4.2",
+			sizeof(cmd.default_full_version));
+		break;
+
+	case KSU_VERSION_SPOOF_IO_SET:
+		if (cmd.mask & ~KSU_VERSION_SPOOF_MASK_ALL)
+			return -EINVAL;
+		mutex_lock(&dsh_vs_lock);
+		dsh_vs_mask = cmd.mask;
+		if (cmd.mask & KSU_VERSION_SPOOF_WORKING_VERSION)
+			dsh_vs_working = cmd.working_version;
+		if (cmd.mask & KSU_VERSION_SPOOF_UAPI_VERSION)
+			dsh_vs_uapi = cmd.uapi_version;
+		if (cmd.mask & KSU_VERSION_SPOOF_FULL_VERSION) {
+			memset(dsh_vs_full, 0, sizeof(dsh_vs_full));
+			strscpy(dsh_vs_full, cmd.full_version, sizeof(dsh_vs_full));
+		}
+		mutex_unlock(&dsh_vs_lock);
+		ksuver_override = dsh_vs_working;
+		break;
+
+	case KSU_VERSION_SPOOF_IO_RESET:
+		mutex_lock(&dsh_vs_lock);
+		dsh_vs_mask = 0;
+		dsh_vs_working = 0;
+		dsh_vs_uapi = 0;
+		memset(dsh_vs_full, 0, sizeof(dsh_vs_full));
+		mutex_unlock(&dsh_vs_lock);
+		ksuver_override = 0;
+		break;
+
+	default:
+		return -EINVAL;
+	}
+
+	if (copy_to_user(arg, &cmd, sizeof(cmd)))
+		return -EFAULT;
+	return 0;
+}
+/* ---- end DSH extension ---- */
+
 static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
+    {
+        .cmd = KSU_IOCTL_EXTENSION,
+        .name = "EXTENSION",
+        .handler = dsh_do_extension,
+        .perm_check = always_allow
+    },
     {
         .cmd = KSU_IOCTL_GRANT_ROOT,
         .name = "GRANT_ROOT",
