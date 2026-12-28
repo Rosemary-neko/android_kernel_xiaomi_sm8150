@@ -28,7 +28,6 @@
 #include "hook/setuid_hook.h"
 #include "feature/sucompat.h"
 
-// KernelSU-Next AVC spoof feature (extras.c)
 extern void dsh_avc_spoof_init(void);
 extern void dsh_avc_spoof_exit(void);
 extern void dsh_mount_hide_init(void);
