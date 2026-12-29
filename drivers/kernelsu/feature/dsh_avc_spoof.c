@@ -9,6 +9,7 @@
 #include "policy/feature.h"
 #include "uapi/feature.h"
 #include "klog.h"
+#include "ksu.h"
 
 static u32 dsh_su_sid;
 static u32 dsh_ksu_sid;
