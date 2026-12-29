@@ -58,8 +58,9 @@ jobs:
       - name: Compile KSU objects (fast fail)
         run: |
           set -o pipefail
+          make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" security/selinux/ 2>&1 | tee selinux-build.log
           make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" drivers/kernelsu/ 2>&1 | tee ksu-build.log
-          test -f out/drivers/kernelsu/kernelsu.o || test -f out/drivers/kernelsu/built-in.a
+          test -f out/drivers/kernelsu/built-in.a
 
       - name: Build kernel
         run: |
@@ -101,6 +102,7 @@ jobs:
           name: logs-${{ matrix.variant }}
           path: |
             build.log
+            selinux-build.log
             ksu-build.log
             dtbo.log
             out/.config
