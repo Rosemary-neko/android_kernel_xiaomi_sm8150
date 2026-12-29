@@ -67,12 +67,6 @@ jobs:
           set -o pipefail
           make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" Image.gz dtbs 2>&1 | tee build.log
 
-      - name: Build dtbo overlay
-        run: |
-          set -o pipefail
-          make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-overlay.dtbo 2>&1 | tee dtbo.log
-          ls -l out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-overlay.dtbo
-
       - name: Collect artifacts
         run: |
           set -euo pipefail
