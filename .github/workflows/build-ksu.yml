@@ -9,9 +9,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         variant: [vanilla, droidspaces]
     steps:
@@ -65,7 +66,7 @@ jobs:
       - name: Build kernel and device trees
         run: |
           set -o pipefail
-          make O=out ARCH=arm64 LLVM=1 -j"$(nproc)" Image.gz dtbs 2>&1 | tee build.log
+          make O=out ARCH=arm64 LLVM=1 -j2 Image.gz dtbs 2>&1 | tee build.log
 
       - name: Collect artifacts
         run: |
