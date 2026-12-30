@@ -2,6 +2,9 @@ name: Build Raphael 6.12 KSU variants
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-ksu.yml"
 
 permissions:
   contents: read
